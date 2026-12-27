@@ -24,7 +24,7 @@ Supported sources and targets are listed in the section *Software*.
 
 ### Architecture
 
-<img src="src/totpsa-architecture.svg" alt="Alternativtext" width="800">
+<img src="src/totpsa-architecture.svg" alt="Architecture: from the smartphone via extract_otp_secrets and the TOTP secrets adapter to Dave's authenticator" width="800">
 
 *The picture shows one example: the TOTP secrets are exported from the Google Authenticator app on the
 smartphone with extract_otp_secrets, and the TOTP secrets adapter imports them into Dave's authenticator
@@ -181,7 +181,7 @@ without one.
 
 #### Johann's totp-secrets-adapter
 
-Go to the [releases section](), download the script and test it by running:
+Go to the [releases section](https://github.com/jonelo/totp-secrets-adapter/releases), download the script and test it by running:
 
 ```
 > python ./totpsa.py --help
@@ -267,7 +267,8 @@ one-time password (column `OTPAuth`) and ignores all others.
   *Export*
 - Choose the 2FAuth format (`2fauth_export.json`) or the otpauth format (`2fauth_export_otpauth.txt`)
 
-Both files contain your secrets in plain text.
+Both files contain your secrets in plain text. Prefer the 2FAuth format: the otpauth format does not
+encode special characters in names, so some of them (e.g. `+` or `?`) cannot be read reliably.
 
 #### Export the one-time passwords from Bitwarden
 
@@ -278,7 +279,9 @@ Both files contain your secrets in plain text.
 
 The file contains all your passwords in plain text. The adapter only uses the logins that have a
 one-time password (`login_totp` or `login.totp`, an otpauth URI, `steam://…` or a bare secret) and
-ignores all other items. Custom fields of these logins are not kept.
+ignores all other items. Custom fields, passkeys, the password history and the URI match settings of these
+logins are not kept; a warning tells you if a login has such data (the CSV export only contains the custom
+fields).
 
 ### Import of the TOTP secrets
 
@@ -360,7 +363,8 @@ Then import `otp.txt` in the app:
 - OTPClient: in the app, or on the command line with
   `otpclient-cli --import --type freeotpplus_plain --file otp.txt`
 
-Delete `otp.txt` after the import. Steam Guard entries are written as `otpauth://steam/…` URIs; Aegis
+Delete `otp.txt` after the import. Steam Guard entries, including those of the otpauth export of 2FAuth
+(`otpauth://totp/Steam:…?digits=5`), are written as `otpauth://steam/…` URIs; Aegis
 understands them, whether other apps do depends on the app.
 
 ### Import into Bitwarden, KeePassXC and Proton Pass
@@ -384,7 +388,7 @@ Then import the file:
 Delete the file after the import. Each record becomes a login with the one-time password in its TOTP
 field (otpauth URI; Steam Guard as `steam://<secret>`). Logins from Apple Passwords keep their title,
 URL, username, password and notes; logins from Bitwarden keep their name, notes, username, password,
-URIs, folder, favorite and reprompt flag and archive date. Bitwarden does not support counter-based (HOTP) one-time
+URIs, folder, favorite flag, reprompt flag and archive date. Bitwarden does not support counter-based (HOTP) one-time
 passwords, such records are skipped with a warning.
 
 ### Convert between formats
@@ -402,9 +406,9 @@ Bitwarden keep their name, notes, username, password, URIs, folder, favorite and
 date between the two Bitwarden formats; in Apple Passwords, folder, favorite, reprompt, archive date and
 all URIs except the first are lost. The formats of extract_otp_secrets, 2FAuth and the otpauth URIs have no place for these
 fields; they are not written, and a warning tells you so. The otpauth URL of the source is copied
-unchanged, except for `otpauth-uris`: there the URI is the only place for the data, so a new one is
-created if the original does not contain everything (e.g. an Apple Passwords URI without a label, whose
-issuer comes from the title).
+unchanged, with two exceptions: a new one is created if special characters (`#`, `&`) in the original are
+not encoded, and for `otpauth-uris`, where the URI is the only place for the data, if the original does not
+contain everything (e.g. an Apple Passwords URI without a label, whose issuer comes from the title).
 
 The same with the short forms of the options (`-s`, `-t`, `-o`; `-a` for `--authenticator`):
 
@@ -414,7 +418,8 @@ The same with the short forms of the options (`-s`, `-t`, `-o`; `-a` for `--auth
 
 The output file is created readable by you only, and an existing file is never overwritten.
 Use `-O/--output-overwrite FILE` instead of `-o/--output FILE` to replace an existing file; the new
-file is also readable by you only, and the old file stays unchanged if writing fails.
+file is also readable by you only, and the old file stays unchanged if writing fails. If there is no
+record to write, the script stops with an error and does not write a file.
 
 ### Use the target authenticator
 

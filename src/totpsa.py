@@ -52,14 +52,14 @@ import sys
 import subprocess
 import tempfile
 import uuid
-from collections import namedtuple
+from collections import Counter, namedtuple
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from getpass import getpass
 from typing import Optional
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode
 
-__version__ = "2.0.0"
+__version__ = "2.1.1"
 
 DEFAULT_AUTHENTICATOR = "authenticator"
 AUTHENTICATOR_URL = "https://github.com/JeNeSuisPasDave/authenticator"
@@ -95,8 +95,12 @@ APPLE_PASS_THROUGH = APPLE_FIELDS[:-1]   # everything except OTPAuth
 TWOFAUTH_APP_PREFIX = "2fauth_"
 TWOFAUTH_APP = TWOFAUTH_APP_PREFIX + "totp-secrets-adapter"
 TWOFAUTH_REQUIRED = ("otp_type", "account", "service", "secret")
+TWOFAUTH_NULLABLE = ("service",)
 TWOFAUTH_TYPES = {"totp": "totp", "hotp": "hotp", "steamtotp": "steam"}
 TWOFAUTH_PASS_THROUGH = ("icon", "icon_mime", "icon_file", "legacy_uri")
+# groups: type, label, query; "#" has no special meaning, see is_well_encoded()
+OTPAUTH_URL = re.compile(r"otpauth://(totp|hotp|steam)(?:/([^?]*))?(?:\?(.*))?",
+                         re.IGNORECASE | re.DOTALL)
 # 2FAuth only imports a text file if every line starts like this
 OTPAUTH_LINE = re.compile(r"^otpauth://(totp|hotp|steam)/", re.IGNORECASE)
 # the header of the current export; importers find the columns by their names
@@ -109,8 +113,10 @@ BITWARDEN_LOGIN_TYPE = 1        # value of "type" in the JSON format
 # the fields of a Bitwarden entry that are kept (OtpRecord.bitwarden)
 BITWARDEN_PASS_THROUGH = ("name", "notes", "username", "password", "uris",
                           "folder", "favorite", "reprompt", "archived")
+CUSTOM_FIELDS = "custom fields"
 # Bitwarden stores Steam Guard secrets as steam://<secret>
 STEAM_SCHEME = "steam://"
+STEAM_ISSUER = "steam"           # in lower case
 
 OTP_TYPES = ("totp", "hotp", "steam")
 EXTRACT_TYPES = ("totp", "hotp")
@@ -151,7 +157,7 @@ class OtpRecord:
         period: validity of a TOTP password in seconds.
         algorithm: hash algorithm in upper case, e.g. "SHA1".
         otpauth: the original otpauth URL of the source, written back verbatim
-            by the writers; None if the source had none.
+            by the writers (see otpauth_url()); None if the source had none.
         apple: the columns APPLE_PASS_THROUGH of an Apple Passwords entry,
             None for other sources.
         twofauth: the fields TWOFAUTH_PASS_THROUGH of a 2FAuth entry, None for
@@ -262,22 +268,23 @@ def collect_files(args):
     '''Returns the input files and expands wildcards.
 
     The script expands wildcards itself, because not all shells perform
-    globbing before they pass the arguments to the script. A pattern that
-    matches no file is reported with a warning.
+    globbing before they pass the arguments to the script. The matches of a
+    pattern are sorted, because the first file determines the line ending of
+    the output. A pattern that matches no file is reported with a warning.
 
     Args:
         args: list of file names and patterns with * or ?, as given on the
             command line.
 
     Returns:
-        list of file names; entries without wildcards are passed unchanged,
-        even if the file does not exist. Empty if only non-matching patterns
-        were given.
+        list of file names; names of existing files and entries without
+        wildcards are passed unchanged, the latter even if the file does not
+        exist. Empty if only non-matching patterns were given.
     '''
     secret_files = []
     for entry in args:
-        if "*" in entry or "?" in entry:
-            files = glob.glob(entry)
+        if ("*" in entry or "?" in entry) and not os.path.exists(entry):
+            files = sorted(glob.glob(entry))
             if not files:
                 print(f"Warning: {entry} does not match any file.")
             secret_files.extend(files)
@@ -316,17 +323,57 @@ def parse_int(value, what, minimum):
     '''
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise InputError(f"{what} is not a number: {value}")
     if number < minimum:
         raise InputError(f"{what} must be at least {minimum}: {value}")
     return number
 
 
+def is_well_encoded(url):
+    '''Tells whether the reserved characters in an otpauth URL are encoded.
+
+    2FAuth decodes the URLs of its otpauth export, so a "#" or "&" in a name is
+    not distinguishable from a delimiter anymore, and other programs misread
+    the URL.
+
+    Args:
+        url: otpauth URL as str.
+
+    Returns:
+        False if the URL contains a "#" or a query field without "=" (the rest
+        of a value with "&"), True otherwise.
+    '''
+    query = url.partition("?")[2]
+    return "#" not in url and all("=" in part for part in query.split("&") if part)
+
+
+def split_label(label):
+    '''Splits the label of an otpauth URL into issuer and account.
+
+    An encoded colon (%3A) only separates them if there is no literal one,
+    otherwise it is part of the issuer or the account.
+
+    Args:
+        label: label as str, still encoded.
+
+    Returns:
+        tuple (issuer, account) of decoded str; issuer is "" if there is none.
+    '''
+    if ":" in label:
+        parts = [unquote(part) for part in label.split(":", 1)]
+    else:
+        parts = unquote(label).split(":", 1)
+    issuer, account = parts if len(parts) == 2 else ("", parts[0])
+    return issuer.strip(), account.strip()
+
+
 def parse_otpauth(url):
     '''Splits an otpauth URL (Key Uri Format) into its parts.
 
     Missing optional parameters get their defaults (digits depend on the type).
+    An issuer parameter that is cut off at a "&" that is not encoded (see
+    is_well_encoded()) is completed from the label.
 
     Args:
         url: otpauth URL as str, e.g. "otpauth://totp/Issuer:alice?secret=...".
@@ -340,23 +387,26 @@ def parse_otpauth(url):
     Raises:
         InputError: the URL is not an otpauth URL of a type in OTP_TYPES, has
             no secret, a HOTP URL has no valid counter, or digits or period are
-            not positive numbers.
+            not positive numbers. The message never contains the URL, because
+            the URL contains the secret.
     '''
-    parsed = urlparse(url)
-    otp_type = parsed.netloc.lower()
-    if parsed.scheme.lower() != "otpauth" or otp_type not in OTP_TYPES:
-        raise InputError(f"not an otpauth URL: {url}")
-    label = unquote(parsed.path.lstrip("/"))
-    label_issuer, account = label.split(":", 1) if ":" in label else ("", label)
-    params = {key.lower(): values[0] for key, values in parse_qs(parsed.query).items()}
-    if not params.get("secret"):
+    match = OTPAUTH_URL.fullmatch(url.strip())
+    if match is None:
+        raise InputError(f"not an otpauth URL of a supported type ({', '.join(OTP_TYPES)})")
+    otp_type = match.group(1).lower()
+    label_issuer, account = split_label((match.group(2) or "").lstrip("/"))
+    params = {key.lower(): values[0] for key, values in parse_qs(match.group(3) or "").items()}
+    if not params.get("secret", "").strip():
         raise InputError("the otpauth URL has no secret")
+    issuer = params.get("issuer", "")
+    if label_issuer.startswith(f"{issuer}&") and not is_well_encoded(url):
+        issuer = label_issuer
     parts = {
         "type": otp_type,
-        "label_issuer": label_issuer.strip(),
-        "account": account.strip(),
+        "label_issuer": label_issuer,
+        "account": account,
         "secret": params["secret"],
-        "issuer": params.get("issuer", ""),
+        "issuer": issuer,
         "counter": None,
         "digits": parse_int(params.get("digits", default_digits(otp_type)), "digits", 1),
         "period": parse_int(params.get("period", DEFAULT_PERIOD), "period", 1),
@@ -396,7 +446,40 @@ def build_otpauth(record):
     return f"otpauth://{record.type}/{label}?{urlencode(params, quote_via=quote)}"
 
 
+def otpauth_url(record):
+    '''Returns the otpauth URL of a record for the writers.
+
+    Args:
+        record: OtpRecord.
+
+    Returns:
+        the original otpauth URL if there is one and other programs can read it
+        (see is_well_encoded()), a newly built one otherwise.
+    '''
+    if record.otpauth and is_well_encoded(record.otpauth):
+        return record.otpauth
+    return build_otpauth(record)
+
+
 # ---------------------------------------------------------------- sources
+
+def require_fields(fields, required, nullable=()):
+    '''Makes sure that a record of a source has all fields that are needed.
+
+    Args:
+        fields: dict with the fields of the record.
+        required: names of the required fields, including "secret".
+        nullable: names of the required fields that may be None.
+
+    Raises:
+        InputError: a required field is missing or None, or the secret is blank.
+    '''
+    missing = [key for key in required
+               if key not in fields or (fields[key] is None and key not in nullable)
+               or (key == "secret" and not str(fields[key]).strip())]
+    if missing:
+        raise InputError(f"lacks {', '.join(missing)}")
+
 
 def record_from_extract(fields):
     '''Creates a record from the fields of extract_otp_secrets (json or csv).
@@ -412,12 +495,10 @@ def record_from_extract(fields):
         OtpRecord; otpauth is set to the url if it is valid.
 
     Raises:
-        InputError: a required field is missing or None, the type is not in
-            EXTRACT_TYPES, or a HOTP record has no valid counter.
+        InputError: a required field is missing (see require_fields()), the
+            type is not in EXTRACT_TYPES, or a HOTP record has no valid counter.
     '''
-    missing = [key for key in EXTRACT_REQUIRED if key not in fields or fields[key] is None]
-    if missing:
-        raise InputError(f"lacks {', '.join(missing)}")
+    require_fields(fields, EXTRACT_REQUIRED)
     otp_type = str(fields.get("type") or "totp").lower()
     if otp_type not in EXTRACT_TYPES:
         raise InputError(f"type {otp_type} is not supported")
@@ -511,8 +592,9 @@ def read_csv_rows(secret_file):
 
     Returns:
         tuple (header, rows): header is the list of column names (empty for an
-        empty file), rows is a list of dicts that map the column names to the
-        values of a line.
+        empty file), rows is a list of tuples (line number, fields): fields is
+        a dict that maps the column names to the values of a row, line number
+        is the last line of the row, as values may contain line breaks.
 
     Raises:
         InputError: the file is not valid UTF-8 or not valid CSV.
@@ -521,7 +603,7 @@ def read_csv_rows(secret_file):
     try:
         with open(secret_file, "r", encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f)
-            return reader.fieldnames or [], list(reader)
+            return reader.fieldnames or [], [(reader.line_num, fields) for fields in reader]
     except (csv.Error, UnicodeDecodeError) as e:
         raise InputError(f"not a valid CSV file ({e})")
 
@@ -546,11 +628,11 @@ def read_extract_csv(secret_file, errors):
     if tuple(header) != EXTRACT_FIELDS:
         raise InputError(f"the first line must be {','.join(EXTRACT_FIELDS)}")
     records = []
-    for row_number, fields in enumerate(rows, start=2):
+    for line_number, fields in rows:
         try:
             records.append(record_from_extract(fields))
         except InputError as e:
-            errors.append(f"{secret_file}: line {row_number} {e}")
+            errors.append(f"{secret_file}: line {line_number} {e}")
     return records
 
 
@@ -579,7 +661,7 @@ def read_apple_passwords(secret_file, errors):
         raise InputError(f"not an Apple Passwords export (column {', '.join(missing)} missing)")
     records = []
     without_otp = 0
-    for row_number, fields in enumerate(rows, start=2):
+    for line_number, fields in rows:
         url = (fields.get("OTPAuth") or "").strip()
         if not url:
             without_otp += 1
@@ -587,7 +669,7 @@ def read_apple_passwords(secret_file, errors):
         try:
             parts = parse_otpauth(url)
         except InputError as e:
-            errors.append(f"{secret_file}: line {row_number} {e}")
+            errors.append(f"{secret_file}: line {line_number} {e}")
             continue
         records.append(record_from_otpauth(
             parts, fields["OTPAuth"], fields.get("Title") or "", fields.get("Username") or "",
@@ -646,28 +728,27 @@ def record_from_2fauth(item):
     the OTP data.
 
     Args:
-        item: dict with at least the keys of TWOFAUTH_REQUIRED; digits,
-            algorithm, period and counter are optional.
+        item: dict with at least the keys of TWOFAUTH_REQUIRED, those of
+            TWOFAUTH_NULLABLE may be None; digits, algorithm, period and
+            counter are optional.
 
     Returns:
         OtpRecord; missing digits, period and algorithm get their defaults, a
         missing HOTP counter becomes 0.
 
     Raises:
-        InputError: item is no dict, a required field is missing or None, the
-            otp_type is not in TWOFAUTH_TYPES, or digits, period or counter
-            are invalid.
+        InputError: item is no dict, a required field is missing (see
+            require_fields()), the otp_type is not in TWOFAUTH_TYPES, or digits,
+            period or counter are invalid.
     '''
     if not isinstance(item, dict):
         raise InputError("is not an object")
-    missing = [key for key in TWOFAUTH_REQUIRED if item.get(key) is None]
-    if missing:
-        raise InputError(f"lacks {', '.join(missing)}")
+    require_fields(item, TWOFAUTH_REQUIRED, TWOFAUTH_NULLABLE)
     otp_type = TWOFAUTH_TYPES.get(str(item["otp_type"]).lower())
     if otp_type is None:
         raise InputError(f"otp_type {item['otp_type']} is not supported")
     record = OtpRecord(
-        issuer=str(item["service"]), name=str(item["account"]),
+        issuer=str(item["service"] or ""), name=str(item["account"]),
         secret=str(item["secret"]), type=otp_type,
         digits=default_digits(otp_type),
         algorithm=str(item.get("algorithm") or DEFAULT_ALGORITHM).upper(),
@@ -683,6 +764,9 @@ def record_from_2fauth(item):
 
 def read_otpauth_uris(secret_file, errors):
     '''Reads a text file with one otpauth URI per line; empty lines are ignored.
+
+    2FAuth writes its Steam Guard accounts as TOTP with 5 digits and the issuer
+    "Steam"; they become records of the type "steam".
 
     Args:
         secret_file: path of the file.
@@ -707,9 +791,14 @@ def read_otpauth_uris(secret_file, errors):
         if not uri:
             continue
         try:
-            records.append(record_from_otpauth(parse_otpauth(uri), uri))
+            record = record_from_otpauth(parse_otpauth(uri), uri)
         except InputError as e:
             errors.append(f"{secret_file}: line {line_number} {e}")
+            continue
+        if (record.type == "totp" and record.issuer.lower() == STEAM_ISSUER
+                and record.digits == STEAM_DIGITS):
+            record.type = "steam"
+        records.append(record)
     return records
 
 
@@ -792,18 +881,39 @@ def record_from_bitwarden(entry, totp):
                                bitwarden=entry)
 
 
-def warn_about_custom_fields(secret_file, with_fields):
-    '''Warns that the custom fields of Bitwarden entries are not kept.
+def lost_bitwarden_data(item):
+    '''Tells which data of a login in a Bitwarden JSON export is not kept.
+
+    Args:
+        item: dict of the login, an element of "items".
+
+    Returns:
+        list of str that describe the data, empty if everything is kept.
+    '''
+    login = item["login"]
+    lost = []
+    if item.get("fields"):
+        lost.append(CUSTOM_FIELDS)
+    if login.get("fido2Credentials"):
+        lost.append("passkeys")
+    if item.get("passwordHistory"):
+        lost.append("password history")
+    if any(uri.get("match") is not None for uri in bitwarden_uris(login)):
+        lost.append("URI match settings")
+    return lost
+
+
+def warn_about_lost_data(secret_file, lost):
+    '''Warns about the data of Bitwarden entries that is not kept.
 
     Args:
         secret_file: path of the file.
-        with_fields: number of entries with custom fields; nothing is printed
-            for 0.
+        lost: collections.Counter that maps the description of the data, e.g.
+            CUSTOM_FIELDS, to the number of entries that have it.
     '''
-    if with_fields:
-        entries = "entry is" if with_fields == 1 else "entries are"
-        print(f"Warning: {secret_file}: the custom fields of {with_fields} "
-              f"{entries} not kept.")
+    for what, count in lost.items():
+        entries = "entry" if count == 1 else "entries"
+        print(f"Warning: {secret_file}: the {what} of {count} {entries} are not kept.")
 
 
 def read_bitwarden_csv(secret_file, errors):
@@ -830,14 +940,15 @@ def read_bitwarden_csv(secret_file, errors):
     if missing:
         raise InputError(f"not a Bitwarden export (column {', '.join(missing)} missing)")
     records = []
-    without_otp = with_fields = 0
-    for row_number, fields in enumerate(rows, start=2):
+    without_otp = 0
+    lost = Counter()
+    for line_number, fields in rows:
         totp = (fields.get("login_totp") or "").strip()
         if fields.get("type") != BITWARDEN_LOGIN or not totp:
             without_otp += 1
             continue
         if (fields.get("fields") or "").strip():
-            with_fields += 1
+            lost[CUSTOM_FIELDS] += 1
         entry = {
             "name": fields.get("name") or "",
             "notes": fields.get("notes") or "",
@@ -853,9 +964,9 @@ def read_bitwarden_csv(secret_file, errors):
         try:
             records.append(record_from_bitwarden(entry, totp))
         except InputError as e:
-            errors.append(f"{secret_file}: line {row_number} {e}")
+            errors.append(f"{secret_file}: line {line_number} {e}")
     report_without_otp(secret_file, without_otp)
-    warn_about_custom_fields(secret_file, with_fields)
+    warn_about_lost_data(secret_file, lost)
     return records
 
 
@@ -875,11 +986,27 @@ def is_bitwarden_export(data):
                                        or data.get("encrypted") is True)
 
 
+def bitwarden_uris(login):
+    '''Returns the URIs of a login in a Bitwarden JSON export.
+
+    Args:
+        login: dict, the value of "login" of an item.
+
+    Returns:
+        list of the dicts in "uris" that have a "uri"; empty if there are none.
+    '''
+    uris = login.get("uris")
+    if not isinstance(uris, list):
+        return []
+    return [uri for uri in uris if isinstance(uri, dict) and uri.get("uri")]
+
+
 def read_bitwarden_json(secret_file, errors):
     '''Reads the unencrypted JSON export of Bitwarden.
 
     Items that are no login or have no one-time password are skipped and only
-    counted in a message; custom fields are not kept.
+    counted in a message; a warning names the data that is not kept (see
+    lost_bitwarden_data()).
 
     Args:
         secret_file: path of the file.
@@ -903,7 +1030,8 @@ def read_bitwarden_json(secret_file, errors):
     folders = {folder.get("id"): folder.get("name") or ""
                for folder in data.get("folders") or [] if isinstance(folder, dict)}
     records = []
-    without_otp = with_fields = 0
+    without_otp = 0
+    lost = Counter()
     for index, item in enumerate(data["items"], start=1):
         if not isinstance(item, dict):
             errors.append(f"{secret_file}: record #{index} is not an object")
@@ -914,16 +1042,13 @@ def read_bitwarden_json(secret_file, errors):
                 or not totp.strip()):
             without_otp += 1
             continue
-        if item.get("fields"):
-            with_fields += 1
-        uris = login.get("uris")
+        lost.update(lost_bitwarden_data(item))
         entry = {
             "name": str(item.get("name") or ""),
             "notes": str(item.get("notes") or ""),
             "username": str(login.get("username") or ""),
             "password": str(login.get("password") or ""),
-            "uris": [str(uri["uri"]) for uri in uris if isinstance(uri, dict) and uri.get("uri")]
-                    if isinstance(uris, list) else [],
+            "uris": [str(uri["uri"]) for uri in bitwarden_uris(login)],
             "folder": folders.get(item.get("folderId"), "") if item.get("folderId") else "",
             "favorite": item.get("favorite") is True,
             "reprompt": 1 if item.get("reprompt") == 1 else 0,
@@ -934,7 +1059,7 @@ def read_bitwarden_json(secret_file, errors):
         except InputError as e:
             errors.append(f"{secret_file}: record #{index} {e}")
     report_without_otp(secret_file, without_otp)
-    warn_about_custom_fields(secret_file, with_fields)
+    warn_about_lost_data(secret_file, lost)
     return records
 
 
@@ -1029,8 +1154,8 @@ def load_records(secret_files, source):
 
 # ---------------------------------------------------------------- file targets
 
-def cannot_create(path, error):
-    '''Reports that the output file cannot be created and exits.
+def cannot_write(path, error):
+    '''Reports that the output file cannot be created or written and exits.
 
     Args:
         path: path of the output file.
@@ -1039,7 +1164,7 @@ def cannot_create(path, error):
     Raises:
         SystemExit: always, exit code 1.
     '''
-    print(f"Error: {path} cannot be created ({error.strerror}).", file=sys.stderr)
+    print(f"Error: {path} cannot be written ({error.strerror}).", file=sys.stderr)
     sys.exit(1)
 
 
@@ -1050,7 +1175,8 @@ def open_output(path, overwrite=False):
     Without overwrite the file is created with O_EXCL. With overwrite the data
     is written into a temporary file in the same directory that replaces the
     old one when it is complete, so the old file survives a failure and never
-    keeps more permissive access rights.
+    keeps more permissive access rights. An incomplete file is always removed,
+    because it may contain secrets.
 
     Args:
         path: path of the output file.
@@ -1062,35 +1188,32 @@ def open_output(path, overwrite=False):
 
     Raises:
         SystemExit: exit code 1 if the file already exists and overwrite is
-            False, or if it cannot be created or replaced; the temporary file
-            is removed in that case.
+            False, or if it cannot be created, written or replaced.
     '''
-    if not overwrite:
-        try:
+    try:
+        if overwrite:
+            directory, name = os.path.split(path)
+            fd, written_path = tempfile.mkstemp(
+                dir=directory or ".", prefix=f".{name}.", suffix=".tmp")
+        else:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            print(f"Error: {path} already exists, it is not overwritten "
-                  f"(use --output-overwrite to replace it).", file=sys.stderr)
-            sys.exit(1)
-        except OSError as e:
-            cannot_create(path, e)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            yield f
-        return
-    directory, name = os.path.split(path)
-    try:
-        fd, temp_path = tempfile.mkstemp(dir=directory or ".", prefix=f".{name}.", suffix=".tmp")
+            written_path = path
+    except FileExistsError:
+        print(f"Error: {path} already exists, it is not overwritten "
+              f"(use --output-overwrite to replace it).", file=sys.stderr)
+        sys.exit(1)
     except OSError as e:
-        cannot_create(path, e)
+        cannot_write(path, e)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             yield f
-        os.replace(temp_path, path)
+        if overwrite:
+            os.replace(written_path, path)
     except OSError as e:
-        os.unlink(temp_path)
-        cannot_create(path, e)
+        os.unlink(written_path)
+        cannot_write(path, e)
     except BaseException:
-        os.unlink(temp_path)
+        os.unlink(written_path)
         raise
 
 
@@ -1102,7 +1225,7 @@ def extract_fields(record):
 
     Returns:
         dict with the keys of EXTRACT_FIELDS; counter is "" for non-HOTP
-        records, url is the original otpauth URL or a newly built one.
+        records, url is the one of otpauth_url().
     '''
     return {
         "name": record.name,
@@ -1110,7 +1233,7 @@ def extract_fields(record):
         "issuer": record.issuer,
         "type": record.type,
         "counter": record.counter if record.type == "hotp" else "",
-        "url": record.otpauth or build_otpauth(record),
+        "url": otpauth_url(record),
     }
 
 
@@ -1194,7 +1317,7 @@ def write_apple_passwords(records, f, layout):
         else:
             apple = {"Title": record.issuer or record.name, "Username": record.name}
         writer.writerow([apple.get(key, "") for key in APPLE_PASS_THROUGH]
-                        + [record.otpauth or build_otpauth(record)])
+                        + [otpauth_url(record)])
 
 
 def twofauth_item(record):
@@ -1204,16 +1327,16 @@ def twofauth_item(record):
         record: OtpRecord; the fields in OtpRecord.twofauth are written back.
 
     Returns:
-        dict with all fields 2FAuth requires; period is None for HOTP, counter
-        is None for the other types, legacy_uri is the original one, else the
-        original otpauth URL, else a newly built one.
+        dict with all fields 2FAuth requires; service is None if the issuer is
+        empty, period is None for HOTP, counter is None for the other types,
+        legacy_uri is the original one, else the one of otpauth_url().
     '''
     pass_through = record.twofauth or {}
     legacy_uri = pass_through.get("legacy_uri")
     return {
         "otp_type": {"steam": "steamtotp"}.get(record.type, record.type),
         "account": record.name,
-        "service": record.issuer,
+        "service": record.issuer or None,
         "icon": pass_through.get("icon"),
         "icon_mime": pass_through.get("icon_mime"),
         "icon_file": pass_through.get("icon_file"),
@@ -1222,8 +1345,7 @@ def twofauth_item(record):
         "algorithm": record.algorithm.lower(),
         "period": None if record.type == "hotp" else record.period,
         "counter": record.counter if record.type == "hotp" else None,
-        "legacy_uri": legacy_uri if legacy_uri is not None
-                      else record.otpauth or build_otpauth(record),
+        "legacy_uri": legacy_uri if legacy_uri is not None else otpauth_url(record),
     }
 
 
@@ -1272,8 +1394,8 @@ def describes(uri, record):
 def write_otpauth_uris(records, f, layout):
     '''Writes records as otpauth URIs, one per line.
 
-    The original URI is written if it is complete (see describes()), a newly
-    built one otherwise.
+    The original URI is written if it is complete (see describes()) and well
+    encoded (see otpauth_url()), a newly built one otherwise.
 
     Args:
         records: list of OtpRecord.
@@ -1282,7 +1404,7 @@ def write_otpauth_uris(records, f, layout):
             final line break is only written if the input file has one.
     '''
     # the URI is the only place for the data, so it must be complete
-    uris = [record.otpauth if describes(record.otpauth, record)
+    uris = [otpauth_url(record) if describes(record.otpauth, record)
             else build_otpauth(record) for record in records]
     f.write(layout.line_ending.join(uris))
     if uris and layout.final_newline:
@@ -1324,17 +1446,15 @@ def bitwarden_totp(record):
 
     Returns:
         steam://<secret> for Steam Guard; the bare secret for a record from
-        Bitwarden that had one; else the original otpauth URL, or a newly
-        built one if there is none.
+        Bitwarden that had one; else the one of otpauth_url().
     '''
     if record.type == "steam":
         return f"{STEAM_SCHEME}{record.secret}"
-    if record.otpauth and record.otpauth.lower().startswith("otpauth://"):
-        return record.otpauth
     # a Bitwarden record without otpauth URL had a bare secret
-    if record.bitwarden:
+    if record.bitwarden and record.otpauth is None:
         return record.secret
-    return build_otpauth(record)
+    # Bitwarden only recognizes an otpauth URL at the start of the field
+    return otpauth_url(record).strip()
 
 
 def write_bitwarden_csv(records, f, layout):
@@ -1476,12 +1596,17 @@ def export_records(loaded, target, output, overwrite):
         overwrite: True to replace an existing output file.
 
     Raises:
-        SystemExit: exit code 1 if the output file cannot be created (see
+        SystemExit: exit code 1 if there is no record to write (no file is
+            created or replaced then) or the output file cannot be written (see
             open_output()).
         OSError: the first input file cannot be read again.
     '''
     records = [record for _, records in loaded for record in records
                if supported_by(target, record)]
+    if not records:
+        print(f"Error: there are no records to write, {output} is not written.",
+              file=sys.stderr)
+        sys.exit(1)
     warn_about_dropped_data(records, target)
     # the output uses the line ending of the first input file
     layout = detect_layout(loaded[0][0])

@@ -1,5 +1,63 @@
 # Release Notes
 
+## version 2.1.1, Dec 27, 2026
+
+### bug fixes
+
+- an invalid otpauth URL is no longer printed in the error message, because it
+  contains the secret
+
+- if the output file cannot be written completely (e.g. because the disk is
+  full), the incomplete file, which may contain secrets, is now also removed with
+  -o/--output, and the error is reported with a message instead of a traceback
+
+- 2FAuth JSON: accounts without a service ("service": null) are accepted;
+  previously the whole import was rejected with "lacks service". An empty issuer
+  is written as null, as 2FAuth does
+
+- otpauth export of 2FAuth: Steam accounts, which 2FAuth writes as
+  otpauth://totp/Steam:...?digits=5, are recognized as Steam Guard; previously
+  they were imported into Dave's authenticator as TOTP and produced wrong codes.
+  They are written as otpauth://steam/... URIs
+
+- otpauth export of 2FAuth: 2FAuth does not encode special characters, so a "#"
+  in a name led to the error "the otpauth URL has no secret" or to lost
+  parameters, and the issuer "AT&T" became "AT". Such URIs are now read
+  correctly, and all targets get a newly built, correctly encoded URI
+
+- an encoded colon in the issuer of an otpauth URL (A%3AB:alice) is no longer
+  taken for the separator of issuer and account name
+
+- a record of extract_otp_secrets or 2FAuth with an empty secret is reported as
+  invalid
+
+- a malformed otpauth URL and infinite numbers in JSON files are reported as
+  invalid input instead of causing a traceback
+
+- error messages for CSV files name the correct line if values contain line
+  breaks (the last line of the entry)
+
+- if there is no record to write, the script stops with an error and exit code 1;
+  previously it wrote an output file without records, and -O/--output-overwrite
+  replaced an existing file with it
+
+- Bitwarden JSON: a warning tells if passkeys, the password history or the URI
+  match settings of a login are not kept; previously only custom fields were
+  mentioned
+
+- the files that match a wildcard pattern are processed in sorted order, and the
+  name of an existing file that contains * or ? is not taken for a pattern
+
+- -v/--version printed 2.0.0 in version 2.1.0
+
+### code quality
+
+- new regression tests in tests/test_totpsa.py (standard library only), run them
+  with "python3 -m unittest discover -s tests"
+
+- README: added the missing link to the releases, a description of the
+  architecture picture and the new behavior described above
+
 ## version 2.1.0, Oct 13, 2026
 
 - support for Bitwarden: its unencrypted JSON and CSV exports can be read, and
